@@ -352,9 +352,10 @@ const corsOptions = {
 };
 
 // The moderation form (opened from an e-mail) posts from this server's own
-// page; the signed token in it is the permission, not the origin.
+// page; the signed token in it is the permission, not the origin. The owner's
+// statistics page works the same way (password, then a SameSite cookie).
 const corsMiddleware = cors(corsOptions);
-app.use((req, res, next) => (req.path === "/moderation/review" ? next() : corsMiddleware(req, res, next)));
+app.use((req, res, next) => (req.path === "/moderation/review" || /^\/admin(\/|$)/.test(req.path) ? next() : corsMiddleware(req, res, next)));
 
 // Preflight (same origin rules as the actual requests)
 app.options("*", cors(corsOptions));
@@ -882,6 +883,7 @@ function requireUserAuth(req, res, next) {
       return res.status(401).json({ ok: false, error: "INVALID_TOKEN" });
     }
     req.user = { userId: decoded.userId };
+    countActive("user", decoded.userId);
     return next();
   } catch {
     return res.status(401).json({ ok: false, error: "INVALID_TOKEN" });
@@ -902,6 +904,7 @@ function requireCompanyAuth(req, res, next) {
       return res.status(401).json({ ok: false, error: "INVALID_TOKEN" });
     }
     req.company = { companyId: decoded.companyId };
+    countActive("company", decoded.companyId);
     return next();
   } catch {
     return res.status(401).json({ ok: false, error: "INVALID_TOKEN" });
@@ -1528,6 +1531,7 @@ app.post("/api/auth/register-user", rlRegister, (req, res) => {
   }
 
   const token = signToken({ type: "user", userId: id });
+  countActive("user", id);
 
   return res.json({ ok: true, token, user: { id, email: e, username: u, firstName: fn, lastName: ln, createdAt } });
 });
@@ -1548,6 +1552,7 @@ app.post("/api/auth/login-user", rlLogin, (req, res) => {
   if (!checkLoginPassword(res, accountKey, row, password)) return;
 
   const token = signToken({ type: "user", userId: row.id });
+  countActive("user", row.id);
 
   return res.json({
     ok: true,
@@ -1656,6 +1661,7 @@ app.post("/api/auth/register-company", rlRegister, (req, res) => {
   db.prepare(`INSERT INTO companies (${cols.join(", ")}) VALUES (${placeholders})`).run(...vals);
 
   const token = signToken({ type: "company", companyId: id });
+  countActive("company", id);
 
   return res.json({
     ok: true,
@@ -1693,6 +1699,7 @@ app.post("/api/auth/login-company", rlLogin, (req, res) => {
   if (!checkLoginPassword(res, accountKey, row, password)) return;
 
   const token = signToken({ type: "company", companyId: row.id });
+  countActive("company", row.id);
 
   return res.json({
     ok: true,
@@ -1954,6 +1961,7 @@ app.delete("/api/auth/delete-user", requireUserAuth, (req, res) => {
     db.prepare("DELETE FROM service_records WHERE user_id = ?").run(userId);
     db.prepare("DELETE FROM service_plans WHERE user_id = ?").run(userId);
     db.prepare("DELETE FROM vehicles WHERE user_id = ?").run(userId);
+    countDeletedAccount("user", db.prepare("SELECT createdAt FROM users WHERE id = ?").get(userId)?.createdAt);
     db.prepare("DELETE FROM users WHERE id = ?").run(userId);
   });
 
@@ -1976,6 +1984,7 @@ app.delete("/api/auth/delete-company", requireCompanyAuth, (req, res) => {
     db.prepare("DELETE FROM ratings WHERE serviceId = ?").run(companyId);
     db.prepare("DELETE FROM inquiries WHERE companyId = ?").run(companyId);
     db.prepare("DELETE FROM company_monthly_stats WHERE companyId = ?").run(companyId);
+    countDeletedAccount("company", db.prepare("SELECT createdAt FROM companies WHERE id = ?").get(companyId)?.createdAt);
     db.prepare("DELETE FROM companies WHERE id = ?").run(companyId);
   });
 
@@ -2630,7 +2639,313 @@ function countMonthly(companyId, column) {
     `INSERT INTO company_monthly_stats (companyId, month, ${column}) VALUES (?, ?, 1)
      ON CONFLICT (companyId, month) DO UPDATE SET ${column} = ${column} + 1`
   ).run(companyId, viennaMonth());
+  bumpUsage(viennaMonth(), "all", column);
 }
+
+// ======================
+// OWNER STATISTICS (/admin)
+// ======================
+// Only numbers: how many, never who.
+//   app_usage    finished counters per period ("2026-12" or "2026-12-08") and kind
+//                metric "active"   different accounts that used the app
+//                       "views" / "calls" / "inquiries"   all companies together
+//                       "deleted"  accounts deleted in this month
+//                       "gone"     deleted accounts that had registered in this month
+//   usage_seen   while a day / month runs: one mark per account, so that it is
+//                counted once. The mark is an HMAC with a random key of that
+//                period; marks and key are deleted when the period is over.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS app_usage (
+    period  TEXT NOT NULL,
+    kind    TEXT NOT NULL,
+    metric  TEXT NOT NULL,
+    n       INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (period, kind, metric)
+  );
+  CREATE TABLE IF NOT EXISTS usage_seen (
+    period  TEXT NOT NULL,
+    mark    TEXT NOT NULL,
+    PRIMARY KEY (period, mark)
+  );
+  CREATE TABLE IF NOT EXISTS usage_keys (
+    period  TEXT PRIMARY KEY,
+    secret  TEXT NOT NULL
+  );
+`);
+
+function bumpUsage(period, kind, metric, by = 1) {
+  db.prepare(
+    `INSERT INTO app_usage (period, kind, metric, n) VALUES (?, ?, ?, ?)
+     ON CONFLICT (period, kind, metric) DO UPDATE SET n = n + excluded.n`
+  ).run(period, kind, metric, by);
+}
+
+// Once: take over what the companies' monthly statistics have counted so far.
+const USAGE_START = "usage-2026-12";
+db.transaction(() => {
+  if (db.prepare("SELECT 1 FROM data_fixes WHERE name = ?").get(USAGE_START)) return;
+  for (const r of db.prepare("SELECT month, SUM(views) AS views, SUM(calls) AS calls, SUM(inquiries) AS inquiries FROM company_monthly_stats GROUP BY month").all()) {
+    for (const metric of ["views", "calls", "inquiries"]) if (r[metric]) bumpUsage(r.month, "all", metric, r[metric]);
+  }
+  db.prepare("INSERT INTO data_fixes (name, appliedAt) VALUES (?, ?)").run(USAGE_START, nowMs());
+})();
+
+const viennaDayFormat = new Intl.DateTimeFormat("en-CA", { timeZone: BUSINESS_TIME_ZONE, year: "numeric", month: "2-digit", day: "2-digit" });
+function viennaDay(ms = nowMs()) {
+  const p = Object.fromEntries(viennaDayFormat.formatToParts(new Date(ms)).map((x) => [x.type, x.value]));
+  return `${p.year}-${p.month}-${p.day}`;
+}
+
+function forgetOldMarks(day = viennaDay()) {
+  const month = day.slice(0, 7);
+  db.prepare("DELETE FROM usage_seen WHERE period NOT IN (?, ?)").run(day, month);
+  db.prepare("DELETE FROM usage_keys WHERE period NOT IN (?, ?)").run(day, month);
+}
+
+const seenToday = { day: "", ids: new Set() }; // spares the database on every further request
+// Never disturbs the request it is called from.
+function countActive(kind, id) {
+  try {
+    const day = viennaDay();
+    const account = `${kind}:${id}`;
+    if (seenToday.day === day && seenToday.ids.has(account)) return;
+    db.transaction(() => {
+      if (seenToday.day !== day) forgetOldMarks(day);
+      for (const period of [day, day.slice(0, 7)]) {
+        db.prepare("INSERT OR IGNORE INTO usage_keys (period, secret) VALUES (?, ?)").run(period, crypto.randomBytes(32).toString("hex"));
+        const { secret } = db.prepare("SELECT secret FROM usage_keys WHERE period = ?").get(period);
+        const mark = crypto.createHmac("sha256", secret).update(account).digest("hex");
+        if (db.prepare("INSERT OR IGNORE INTO usage_seen (period, mark) VALUES (?, ?)").run(period, mark).changes) bumpUsage(period, kind, "active");
+      }
+    })();
+    if (seenToday.day !== day) {
+      seenToday.day = day;
+      seenToday.ids.clear();
+    }
+    seenToday.ids.add(account);
+  } catch (e) {
+    console.log("⚠️ Usage count warning:", e?.message || e);
+  }
+}
+setInterval(() => {
+  try {
+    forgetOldMarks();
+  } catch {}
+}, 60 * 60 * 1000).unref?.();
+
+// Called inside the delete transaction, before the account row is removed.
+function countDeletedAccount(kind, createdAt) {
+  bumpUsage(viennaMonth(), kind, "deleted");
+  if (Number(createdAt) > 0) bumpUsage(viennaMonth(Number(createdAt)), kind, "gone");
+}
+
+// ---- the page. Off until ADMIN_PASSWORD (12+ characters) is set. ----
+const ADMIN_PASSWORD = String(process.env.ADMIN_PASSWORD || "").trim();
+const ADMIN_ON = ADMIN_PASSWORD.length >= 12;
+if (ADMIN_PASSWORD && !ADMIN_ON) console.warn("⚠️ ADMIN_PASSWORD needs at least 12 characters; /admin stays off.");
+// part of the session, so that a new password ends all old sessions
+const ADMIN_STAMP = crypto.createHmac("sha256", JWT_SECRET).update(`admin:${ADMIN_PASSWORD}`).digest("hex");
+const ADMIN_SESSION_S = 12 * 60 * 60;
+const rlAdmin = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 20, keyPrefix: "admin" });
+const adminThrottle = createFailureThrottle();
+
+function adminCookie(value, maxAge) {
+  return `ah_admin=${value}; Path=/admin; Max-Age=${maxAge}; HttpOnly; SameSite=Strict${IS_PROD ? "; Secure" : ""}`;
+}
+function isAdmin(req) {
+  const m = String(req.headers.cookie || "").match(/(?:^|;\s*)ah_admin=([^;]+)/);
+  if (!m) return false;
+  try {
+    const d = jwt.verify(m[1], JWT_SECRET);
+    return d?.type === "admin" && d.stamp === ADMIN_STAMP;
+  } catch {
+    return false;
+  }
+}
+
+const ADMIN_CSS = `
+*{box-sizing:border-box}body{font:16px/1.45 system-ui,sans-serif;background:#0b0b0e;color:#f6f6f8;margin:0;padding:20px 16px 48px}
+main{max-width:1080px;margin:auto}h1{font-size:1.5rem;margin:0}h2{font-size:1.1rem;margin:32px 0 10px}
+header{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:18px}
+p,.note{color:#b6b6c0}.note{font-size:.88rem;margin:8px 0 0}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+.tile{background:#17171d;border-radius:14px;padding:14px}.tile span{display:block;color:#b6b6c0;font-size:.88rem}
+.tile b{display:block;font-size:1.8rem;line-height:1.2}.tile small{color:#b6b6c0}
+.scroll{overflow-x:auto;background:#17171d;border-radius:14px}
+table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
+th,td{padding:10px 12px;text-align:right;white-space:nowrap;border-top:1px solid #2a2a33}
+thead th{border-top:0;color:#b6b6c0;font-weight:600;font-size:.85rem}
+th:first-child,td:first-child{text-align:left}tbody th{font-weight:600;white-space:normal;min-width:130px}
+.bar{display:inline-block;height:10px;border-radius:0 4px 4px 0;background:#e8622a;vertical-align:middle}
+td.wide{width:55%;text-align:left}
+input,button{font:inherit;min-height:48px;border-radius:12px;border:1px solid #3a3a45;padding:0 14px}
+input{width:100%;background:#17171d;color:#fff;margin:6px 0 14px}
+button{background:#fa5a1b;color:#160903;font-weight:700;border:0}button.quiet{background:#2b2b33;color:#fff;min-height:44px}
+.login{max-width:380px;margin:12vh auto 0}.err{color:#ffb39a}`;
+function adminPage(res, status, body) {
+  res.setHeader("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("Cache-Control", "no-store");
+  return res
+    .status(status)
+    .type("html")
+    .send(
+      `<!doctype html><html lang="bg"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>AutoHelp – статистика</title><style>${ADMIN_CSS}</style></head><body><main>${body}</main></body></html>`
+    );
+}
+function adminLogin(res, status, error = "") {
+  return adminPage(
+    res,
+    status,
+    `<form class="login" method="post" action="/admin/login"><h1>AutoHelp – статистика</h1>${error ? `<p class="err" role="alert">${error}</p>` : ""}
+     <p><label for="p">Парола</label><input id="p" name="password" type="password" autocomplete="current-password" required autofocus></p><button>Влез</button></form>`
+  );
+}
+
+const BG_MONTHS = ["януари", "февруари", "март", "април", "май", "юни", "юли", "август", "септември", "октомври", "ноември", "декември"];
+const bgMonth = (m) => `${BG_MONTHS[Number(m.slice(5)) - 1]} ${m.slice(0, 4)}`;
+const bgDay = (d) => `${d.slice(8)}.${d.slice(5, 7)}.`;
+const bgNumber = (n) => Number(n || 0).toLocaleString("bg-BG");
+
+function ownerStats() {
+  const month = viennaMonth();
+  const day = viennaDay();
+  const startedAt = Number(db.prepare("SELECT appliedAt FROM data_fixes WHERE name = ?").get(USAGE_START)?.appliedAt || nowMs());
+  const countingFrom = viennaMonth(startedAt);
+  const usage = new Map(db.prepare("SELECT period, kind, metric, n FROM app_usage").all().map((r) => [`${r.period}|${r.kind}|${r.metric}`, r.n]));
+  const used = (period, kind, metric) => usage.get(`${period}|${kind}|${metric}`) || 0;
+
+  const perMonth = (table) => {
+    const out = new Map();
+    for (const r of db.prepare(`SELECT createdAt FROM ${table} WHERE createdAt > 0`).all()) {
+      const m = viennaMonth(Number(r.createdAt));
+      out.set(m, (out.get(m) || 0) + 1);
+    }
+    return out;
+  };
+  const users = perMonth("users");
+  const companies = perMonth("companies");
+  const ratings = perMonth("ratings");
+  const gone = [...usage.keys()].filter((k) => k.endsWith("|gone")).map((k) => k.slice(0, 7));
+
+  const first = [month, ...users.keys(), ...companies.keys(), ...gone].sort()[0];
+  const months = [];
+  for (let [y, m] = month.split("-").map(Number), i = 0; i < 36; i++) {
+    const key = `${y}-${String(m).padStart(2, "0")}`;
+    if (key < first) break;
+    const counted = key >= countingFrom;
+    months.push({
+      month: key,
+      users: (users.get(key) || 0) + used(key, "user", "gone"),
+      companies: (companies.get(key) || 0) + used(key, "company", "gone"),
+      ratings: ratings.get(key) || 0,
+      activeUsers: counted ? used(key, "user", "active") : null,
+      activeCompanies: counted ? used(key, "company", "active") : null,
+      views: counted ? used(key, "all", "views") : null,
+      calls: counted ? used(key, "all", "calls") : null,
+      inquiries: counted ? used(key, "all", "inquiries") : null,
+      deleted: counted ? used(key, "user", "deleted") + used(key, "company", "deleted") : null,
+    });
+    m -= 1;
+    if (m === 0) [y, m] = [y - 1, 12];
+  }
+
+  const days = [];
+  const firstDay = viennaDay(startedAt);
+  const [dy, dm, dd] = day.split("-").map(Number);
+  for (let back = 0; back < 14; back++) {
+    const key = new Date(Date.UTC(dy, dm - 1, dd - back)).toISOString().slice(0, 10);
+    if (key < firstDay) break;
+    days.push({ day: key, users: used(key, "user", "active"), companies: used(key, "company", "active") });
+  }
+
+  const one = (sql) => Number(db.prepare(sql).get().n || 0);
+  return {
+    month,
+    startedOn: firstDay,
+    totals: {
+      users: one("SELECT COUNT(*) AS n FROM users"),
+      companies: one("SELECT COUNT(*) AS n FROM companies"),
+      vehicles: one("SELECT COUNT(*) AS n FROM vehicles"),
+      views: one("SELECT SUM(viewCount) AS n FROM companies"),
+      calls: one("SELECT SUM(callCount) AS n FROM companies"),
+      inquiries: one("SELECT SUM(n) AS n FROM app_usage WHERE kind = 'all' AND metric = 'inquiries'"),
+    },
+    months,
+    days,
+    shops: db
+      .prepare(
+        `SELECT c.companyName AS name, COALESCE(c.viewCount, 0) AS views, COALESCE(c.callCount, 0) AS calls,
+                COALESCE(s.views, 0) AS monthViews, COALESCE(s.calls, 0) AS monthCalls,
+                (SELECT COALESCE(SUM(inquiries), 0) FROM company_monthly_stats x WHERE x.companyId = c.id) AS inquiries,
+                (SELECT COUNT(*) FROM inquiries q WHERE q.companyId = c.id AND q.reply IS NULL) AS unanswered
+         FROM companies c LEFT JOIN company_monthly_stats s ON s.companyId = c.id AND s.month = ?
+         ORDER BY views DESC, calls DESC, name`
+      )
+      .all(month),
+  };
+}
+
+app.get("/admin", (req, res, next) => {
+  if (!ADMIN_ON) return next();
+  if (!isAdmin(req)) return adminLogin(res, 200);
+  const s = ownerStats();
+  const now = s.months[0];
+  const today = s.days[0] || { users: 0, companies: 0 };
+  const tile = (label, n, small = "") => `<div class="tile"><span>${label}</span><b>${bgNumber(n)}</b>${small ? `<small>${small}</small>` : ""}</div>`;
+  const cell = (n) => `<td>${n === null ? "–" : bgNumber(n)}</td>`;
+  const max = Math.max(1, ...s.days.map((d) => d.users + d.companies));
+  return adminPage(
+    res,
+    200,
+    `<header><h1>AutoHelp – статистика</h1><form method="post" action="/admin/logout"><button class="quiet">Изход</button></form></header>
+    <div class="tiles">
+      ${tile("Шофьори", s.totals.users, `нови този месец: ${bgNumber(now.users)}`)}
+      ${tile("Фирми", s.totals.companies, `нови този месец: ${bgNumber(now.companies)}`)}
+      ${tile("Влизали днес", today.users + today.companies, `шофьори ${bgNumber(today.users)}, фирми ${bgNumber(today.companies)}`)}
+      ${tile("Влизали този месец", now.activeUsers + now.activeCompanies, `шофьори ${bgNumber(now.activeUsers)}, фирми ${bgNumber(now.activeCompanies)}`)}
+      ${tile("Гледания на сервизи", s.totals.views, `този месец: ${bgNumber(now.views)}`)}
+      ${tile("Обаждания", s.totals.calls, `този месец: ${bgNumber(now.calls)}`)}
+      ${tile("Запитвания", s.totals.inquiries, `този месец: ${bgNumber(now.inquiries)}`)}
+      ${tile("Автомобили в гаража", s.totals.vehicles)}
+    </div>
+    <h2>По месеци</h2>
+    <div class="scroll"><table id="months"><thead><tr><th>Месец</th><th>Нови шофьори</th><th>Нови фирми</th><th>Влизали шофьори</th><th>Влизали фирми</th><th>Гледания</th><th>Обаждания</th><th>Запитвания</th><th>Оценки</th><th>Изтрити акаунти</th></tr></thead><tbody>
+    ${s.months.map((m) => `<tr><th scope="row">${bgMonth(m.month)}</th>${[m.users, m.companies, m.activeUsers, m.activeCompanies, m.views, m.calls, m.inquiries, m.ratings, m.deleted].map(cell).join("")}</tr>`).join("")}
+    </tbody></table></div>
+    <p class="note">„–“ значи, че тогава още не се е броило по месеци. Броенето на влизанията започва на ${bgDay(s.startedOn)}${s.startedOn.slice(0, 4)}. Всеки акаунт се брои веднъж на ден и веднъж на месец. Обаждане е натискане на бутона за обаждане.</p>
+    <h2>Влизали през последните 14 дни</h2>
+    <div class="scroll"><table id="days"><thead><tr><th>Ден</th><th>Шофьори</th><th>Фирми</th><th>Общо</th><th></th></tr></thead><tbody>
+    ${s.days
+      .map((d) => {
+        const n = d.users + d.companies;
+        return `<tr><th scope="row">${bgDay(d.day)}</th>${cell(d.users)}${cell(d.companies)}${cell(n)}<td class="wide">${n ? `<span class="bar" style="width:${Math.max(2, Math.round((n / max) * 100))}%"></span>` : ""}</td></tr>`;
+      })
+      .join("")}
+    </tbody></table></div>
+    <h2>По сервизи</h2>
+    <div class="scroll"><table id="shops"><thead><tr><th>Сервиз</th><th>Гледания общо</th><th>този месец</th><th>Обаждания общо</th><th>този месец</th><th>Запитвания</th><th>Без отговор</th></tr></thead><tbody>
+    ${s.shops.map((c) => `<tr><th scope="row">${escapeHtml(c.name)}</th>${[c.views, c.monthViews, c.calls, c.monthCalls, c.inquiries, c.unanswered].map(cell).join("")}</tr>`).join("")}
+    </tbody></table></div>`
+  );
+});
+
+app.post("/admin/login", (req, res, next) => (ADMIN_ON ? rlAdmin(req, res, next) : next("route")), (req, res) => {
+  const wait = adminThrottle.retryAfterMs("admin");
+  if (wait > 0) return adminLogin(res, 429, "Твърде много опити. Изчакай две минути и опитай пак.");
+  const digest = (v) => crypto.createHash("sha256").update(String(v ?? "")).digest();
+  if (!crypto.timingSafeEqual(digest(req.body?.password), digest(ADMIN_PASSWORD))) {
+    adminThrottle.fail("admin");
+    return adminLogin(res, 401, "Грешна парола.");
+  }
+  adminThrottle.clear("admin");
+  res.setHeader("Set-Cookie", adminCookie(jwt.sign({ type: "admin", stamp: ADMIN_STAMP }, JWT_SECRET, { expiresIn: ADMIN_SESSION_S }), ADMIN_SESSION_S));
+  return res.redirect(303, "/admin");
+});
+app.post("/admin/logout", (req, res) => {
+  res.setHeader("Set-Cookie", adminCookie("", 0));
+  return res.redirect(303, "/admin");
+});
 
 // GET /api/company/stats/monthly — the company's own last 6 months, oldest first
 app.get("/api/company/stats/monthly", requireCompanyAuth, (req, res) => {

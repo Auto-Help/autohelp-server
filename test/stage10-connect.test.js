@@ -231,7 +231,7 @@ test("position fix: only an unchanged address without a position; once per datab
     assert.deepEqual(await pos(1), [48.5, 16.5]);
     assert.deepEqual(await pos(2), [null, null]);
     const db = new Database(path.join(s.dir, "test.sqlite"), { readonly: true });
-    assert.equal(db.prepare("SELECT COUNT(*) n FROM data_fixes").get().n, 1);
+    assert.equal(db.prepare("SELECT COUNT(*) n FROM data_fixes WHERE name = 'positions-2026-12'").get().n, 1);
     db.close();
   } finally {
     await s.stop();
