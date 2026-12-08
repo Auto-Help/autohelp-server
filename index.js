@@ -351,7 +351,10 @@ const corsOptions = {
   methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
 };
 
-app.use(cors(corsOptions));
+// The moderation form (opened from an e-mail) posts from this server's own
+// page; the signed token in it is the permission, not the origin.
+const corsMiddleware = cors(corsOptions);
+app.use((req, res, next) => (req.path === "/moderation/review" ? next() : corsMiddleware(req, res, next)));
 
 // Preflight (same origin rules as the actual requests)
 app.options("*", cors(corsOptions));
@@ -507,6 +510,28 @@ const upload = multer({
 // ======================
 const db = new Database(DB_FILE);
 db.pragma("journal_mode = WAL");
+
+// One copy of an existing database, made before this version changes anything
+// in it. It lies next to the database (never served) and is deleted after 30
+// days, as it contains personal data. A failed copy never stops the start:
+// the changes below only add to the database.
+const PRE_UPDATE_BACKUP = `${DB_FILE}.before-2026-12`;
+function deleteOldBackup() {
+  try {
+    if (Date.now() - fs.statSync(PRE_UPDATE_BACKUP).mtimeMs > 30 * 24 * 60 * 60 * 1000) fs.unlinkSync(PRE_UPDATE_BACKUP);
+  } catch {}
+}
+try {
+  const hasTable = (name) => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name);
+  if (hasTable("companies") && !hasTable("data_fixes") && !fs.existsSync(PRE_UPDATE_BACKUP)) {
+    db.prepare("VACUUM INTO ?").run(PRE_UPDATE_BACKUP);
+    console.log("✅ Database copied before the update");
+  }
+} catch (e) {
+  console.log("⚠️ Backup warning:", e?.message || e);
+}
+deleteOldBackup();
+setInterval(deleteOldBackup, 12 * 60 * 60 * 1000).unref?.();
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS users (
@@ -668,6 +693,107 @@ try {
 } catch (e) {
   console.log("⚠️ Migration warning:", e?.message || e);
 }
+
+// Reviews, enquiries and monthly statistics (migration, additive only).
+//   ratings.comment       the driver's optional text; NULL = stars only
+//   ratings.commentAt     when the text was last written (ms)
+//   ratings.commentHidden 1 = hidden by moderation (the stars still count)
+try {
+  addColumnIfMissing("ratings", "comment TEXT");
+  addColumnIfMissing("ratings", "commentAt INTEGER");
+  addColumnIfMissing("ratings", "commentHidden INTEGER NOT NULL DEFAULT 0");
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS review_reports (
+      ratingId     TEXT NOT NULL,
+      reporterType TEXT NOT NULL CHECK (reporterType IN ('user','company')),
+      reporterId   TEXT NOT NULL,
+      createdAt    INTEGER NOT NULL,
+      PRIMARY KEY (ratingId, reporterType, reporterId)
+    );
+
+    CREATE TABLE IF NOT EXISTS inquiries (
+      id               TEXT PRIMARY KEY,
+      companyId        TEXT NOT NULL,
+      userId           TEXT NOT NULL,
+      message          TEXT NOT NULL,
+      phone            TEXT,
+      lang             TEXT,
+      clientRef        TEXT,
+      createdAt        INTEGER NOT NULL,
+      readAt           INTEGER,
+      reply            TEXT,
+      repliedAt        INTEGER,
+      replySeenAt      INTEGER,
+      hiddenByCompany  INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_inquiries_company ON inquiries(companyId, createdAt);
+    CREATE INDEX IF NOT EXISTS idx_inquiries_user ON inquiries(userId, createdAt);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_inquiries_client_ref
+      ON inquiries(userId, clientRef) WHERE clientRef IS NOT NULL;
+
+    -- One row per company and month (Vienna time). Counting starts with this
+    -- version; the all-time totals in companies.viewCount / callCount stay.
+    CREATE TABLE IF NOT EXISTS company_monthly_stats (
+      companyId  TEXT NOT NULL,
+      month      TEXT NOT NULL,
+      views      INTEGER NOT NULL DEFAULT 0,
+      calls      INTEGER NOT NULL DEFAULT 0,
+      inquiries  INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (companyId, month)
+    );
+
+    CREATE TABLE IF NOT EXISTS data_fixes (
+      name      TEXT PRIMARY KEY,
+      appliedAt INTEGER NOT NULL
+    );
+  `);
+} catch (e) {
+  console.log("⚠️ Migration warning:", e?.message || e);
+}
+
+// One-time: positions for workshops that registered without one, looked up
+// from their own published address (OpenStreetMap, building-level matches
+// only). A row is changed only while it still has no position AND still has
+// exactly this address, so a position set by the company is never touched.
+// Runs once per database (data_fixes), so a position the company removes
+// later does not come back.
+const POSITION_FIX = "positions-2026-12";
+const POSITION_FIX_ROWS = [
+  ["c_20f4c62304e7b9037202", "Johan Plöch-Gasse 8, 2000 Stockerau, AT", 48.381892, 16.232047],
+  ["c_716b8ba681291a841c7d", "Triester Straße 220, 1230 Wien, Österreich", 48.140965, 16.328104],
+  ["c_94952d3d5d66ff4db4b8", "Breitenfurter Straße 31, 1120 Wien, Österreich", 48.171522, 16.325721],
+  ["c_b287192a9d06728fb4c2", "Neilreichgasse 105, 1100 Wien, Österreich", 48.165727, 16.364551],
+  ["c_14dd1add093b9d5886ce", "Liesinger Flur Gasse 15, 1230 Wien, Österreich", 48.132235, 16.30431],
+  ["c_dc800d41c1333872c2fb", "Himbergerstraße 50, 1100 Wiem, Österreich", 48.136178, 16.383261],
+  ["c_6325bd16441dfd69a14b", "Etrichstraße 40, 1110 Wien, Österreich", 48.152669, 16.464399],
+  ["c_24dedcd93d977b6efdda", "Muhrengasse 55, 1100 Wien, Österreich", 48.169351, 16.37223],
+  ["c_6ff4bc91bc5f6940ea4b", "Perfektestrasse 88 Halle 19, 1230 Wien, Österreich", 48.136803, 16.307045],
+  ["c_c38182e612cbc2b65043", "Holzmangasse 1, 1210 Wien, Österreich", 48.263062, 16.44894],
+  ["c_587f94a3952e0abcd8cd", "Ortstrasse 18a, 2331 Vösendorf, Österreich", 48.124727, 16.322161],
+  ["c_a2f3187f87bf95ffe31a", "Industriestraße a6/tor2b, 2345 Brunn am gebirge, Österreich", 48.110732, 16.302371],
+];
+try {
+  db.transaction(() => {
+    if (db.prepare("SELECT 1 FROM data_fixes WHERE name = ?").get(POSITION_FIX)) return;
+    const set = db.prepare("UPDATE companies SET lat = ?, lng = ? WHERE id = ? AND address = ? AND lat IS NULL AND lng IS NULL");
+    let changed = 0;
+    for (const [id, address, lat, lng] of POSITION_FIX_ROWS) changed += set.run(lat, lng, id, address).changes;
+    db.prepare("INSERT INTO data_fixes (name, appliedAt) VALUES (?, ?)").run(POSITION_FIX, Date.now());
+    if (changed) console.log(`✅ ${POSITION_FIX}: ${changed} positions added`);
+  })();
+} catch (e) {
+  console.log("⚠️ Position fix warning:", e?.message || e);
+}
+
+// Enquiries are personal messages: kept for 12 months at most.
+const INQUIRY_KEEP_MS = 365 * 24 * 60 * 60 * 1000;
+function deleteOldInquiries() {
+  try {
+    db.prepare("DELETE FROM inquiries WHERE createdAt <= ?").run(Date.now() - INQUIRY_KEEP_MS);
+  } catch {}
+}
+deleteOldInquiries();
+setInterval(deleteOldInquiries, 12 * 60 * 60 * 1000).unref?.();
 
 // Cleanup expired resets periodically
 setInterval(() => {
@@ -1062,11 +1188,21 @@ function msg(lang, key) {
       de: "Wenn die E-Mail existiert, senden wir dir einen Link zum Zurücksetzen.",
       en: "If this email exists, you'll receive a reset link.",
       bg: "Ако този имейл съществува, ще получиш линк за смяна на паролата.",
+      ro: "Dacă acest e-mail există, vei primi un link de resetare.",
+      ru: "Если этот адрес существует, вы получите ссылку для смены пароля.",
+      sr: "Ako ovaj e-mail postoji, dobićeš link za promenu lozinke.",
+      tr: "Bu e-posta kayıtlıysa bir sıfırlama bağlantısı alacaksın.",
+      pl: "Jeśli ten e-mail istnieje, otrzymasz link do zmiany hasła.",
     },
     subject: {
       de: "AutoHelp – Passwort zurücksetzen",
       en: "AutoHelp – Reset your password",
       bg: "AutoHelp – Смяна на парола",
+      ro: "AutoHelp – Resetarea parolei",
+      ru: "AutoHelp – Смена пароля",
+      sr: "AutoHelp – Promena lozinke",
+      tr: "AutoHelp – Şifre sıfırlama",
+      pl: "AutoHelp – Zmiana hasła",
     },
     emailText: {
       de: (link) =>
@@ -1075,6 +1211,16 @@ function msg(lang, key) {
         `Hi,\n\nclick this link to reset your password:\n${link}\n\nThis link is valid for 30 minutes.\n\nIf this wasn't you, ignore this email.`,
       bg: (link) =>
         `Здравей,\n\nнатисни този линк, за да смениш паролата си:\n${link}\n\nЛинкът е валиден 30 минути.\n\nАко не си ти, просто игнорирай този имейл.`,
+      ro: (link) =>
+        `Salut,\n\napasă pe acest link pentru a-ți reseta parola:\n${link}\n\nLinkul este valabil 30 de minute.\n\nDacă nu ai fost tu, ignoră acest e-mail.`,
+      ru: (link) =>
+        `Здравствуйте,\n\nнажмите на эту ссылку, чтобы сменить пароль:\n${link}\n\nСсылка действительна 30 минут.\n\nЕсли это были не вы, просто проигнорируйте это письмо.`,
+      sr: (link) =>
+        `Zdravo,\n\nklikni na ovaj link da promeniš lozinku:\n${link}\n\nLink važi 30 minuta.\n\nAko to nisi bio/la ti, ignoriši ovaj e-mail.`,
+      tr: (link) =>
+        `Merhaba,\n\nşifreni sıfırlamak için bu bağlantıya tıkla:\n${link}\n\nBağlantı 30 dakika geçerlidir.\n\nBu isteği sen yapmadıysan bu e-postayı dikkate alma.`,
+      pl: (link) =>
+        `Cześć,\n\nkliknij ten link, aby zmienić hasło:\n${link}\n\nLink jest ważny 30 minut.\n\nJeśli to nie Ty, zignoruj tę wiadomość.`,
     },
   };
   const v = Object.hasOwn(dict, key) ? dict[key] : null;
@@ -1103,6 +1249,7 @@ app.get("/health", (req, res) => {
     ...(IS_PROD ? {} : { uploadDir: UPLOAD_DIR, dbFile: DB_FILE }),
     dbFileExists: exists,
     dbFileSize: size,
+    updateBackup: fs.existsSync(PRE_UPDATE_BACKUP),
     time: new Date().toISOString(),
   });
 });
@@ -1225,7 +1372,29 @@ app.post(
 // ======================
 // RESET PASSWORD LANDING PAGE
 // ======================
+// [title, text, button, hint on a computer]; "lang" comes from the link in the
+// e-mail, links without it follow the browser's language.
+const RESET_PAGE = {
+  de: ["Passwort zurücksetzen", "Tippe auf den Button, um AutoHelp zu öffnen und dein Passwort zu ändern.", "AutoHelp öffnen", "Am Computer? Öffne die E-Mail auf deinem Handy."],
+  en: ["Reset password", "Tap the button to open AutoHelp and change your password.", "Open AutoHelp", "On a computer? Open the e-mail on your phone."],
+  bg: ["Смяна на парола", "Натисни бутона, за да отвориш AutoHelp и да смениш паролата.", "Отвори AutoHelp", "Ако си на компютър — отвори имейла на телефона."],
+  ro: ["Resetarea parolei", "Apasă butonul pentru a deschide AutoHelp și a-ți schimba parola.", "Deschide AutoHelp", "Ești la calculator? Deschide e-mailul pe telefon."],
+  ru: ["Смена пароля", "Нажмите кнопку, чтобы открыть AutoHelp и сменить пароль.", "Открыть AutoHelp", "Вы за компьютером? Откройте письмо на телефоне."],
+  sr: ["Promena lozinke", "Pritisni dugme da otvoriš AutoHelp i promeniš lozinku.", "Otvori AutoHelp", "Na računaru si? Otvori e-mail na telefonu."],
+  tr: ["Şifre sıfırlama", "AutoHelp'i açıp şifreni değiştirmek için düğmeye dokun.", "AutoHelp'i aç", "Bilgisayarda mısın? E-postayı telefonunda aç."],
+  pl: ["Zmiana hasła", "Naciśnij przycisk, aby otworzyć AutoHelp i zmienić hasło.", "Otwórz AutoHelp", "Przy komputerze? Otwórz e-mail na telefonie."],
+};
+function resetPageLang(req) {
+  for (const raw of [req.query.lang, req.headers["accept-language"]]) {
+    const l = String(raw || "").slice(0, 2).toLowerCase();
+    if (Object.hasOwn(RESET_PAGE, l)) return l;
+  }
+  return "en";
+}
+
 app.get("/reset-password", (req, res) => {
+  const pageLang = resetPageLang(req);
+  const [pageTitle, pageText, pageButton, pageHint] = RESET_PAGE[pageLang];
   const token = String(req.query.token || "");
   const deepBase = normalizeDeepLinkBase(APP_DEEP_LINK_BASE);
 
@@ -1245,11 +1414,11 @@ app.get("/reset-password", (req, res) => {
   res.setHeader("Cache-Control", "no-store");
   res.setHeader("Content-Type", "text/html; charset=utf-8");
   res.send(`<!doctype html>
-<html>
+<html lang="${pageLang}">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>AutoHelp – Reset password</title>
+<title>AutoHelp – ${pageTitle}</title>
 <style>
 body{font-family:system-ui,-apple-system,Segoe UI,Roboto;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#0b0f14;color:#fff}
 .card{max-width:680px;padding:24px;border:1px solid #2a2f3a;border-radius:16px;background:#111827}
@@ -1261,13 +1430,13 @@ code{background:#0b1220;padding:2px 6px;border-radius:8px}
 </head>
 <body>
 <div class="card">
-  <h2 style="margin:0 0 8px 0;">Смяна на парола</h2>
-  <div class="muted">Натисни бутона, за да отвориш AutoHelp и да смениш паролата.</div>
+  <h2 style="margin:0 0 8px 0;">${pageTitle}</h2>
+  <div class="muted">${pageText}</div>
 
-  <a class="btn" href="${appLink}">Open AutoHelp</a>
+  <a class="btn" href="${appLink}">${pageButton}</a>
   ${expoGoLink ? `<a class="btn" style="margin-left:10px" href="${expoGoLink}">Open in Expo Go</a>` : ""}
 
-  <div class="row muted">Ако си на компютър — отвори имейла на телефона.</div>
+  <div class="row muted">${pageHint}</div>
   <div class="row muted">App deep link: <code>${appLink}</code></div>
   ${expoGoLink ? `<div class="row muted">Expo Go link: <code>${expoGoLink}</code></div>` : ""}
 </div>
@@ -1723,7 +1892,8 @@ app.post("/api/auth/forgot-password", rlForgot, async (req, res) => {
   ).run(tokenHash, acc.type, acc.id, expiresAt, createdAt);
 
   const publicBase = getPublicBaseUrl(req);
-  const resetLink = `${publicBase}/reset-password?token=${encodeURIComponent(rawToken)}`;
+  const linkLang = lang.toLowerCase();
+  const resetLink = `${publicBase}/reset-password?token=${encodeURIComponent(rawToken)}${Object.hasOwn(RESET_PAGE, linkLang) ? `&lang=${linkLang}` : ""}`;
 
   // Answer first, send afterwards: waiting for SMTP only for existing
   // accounts would reveal through the response time that the account exists.
@@ -1777,7 +1947,10 @@ app.delete("/api/auth/delete-user", requireUserAuth, (req, res) => {
 
   const deleteAccount = db.transaction(() => {
     db.prepare("DELETE FROM password_resets WHERE accountType = 'user' AND accountId = ?").run(userId);
+    db.prepare("DELETE FROM review_reports WHERE ratingId IN (SELECT id FROM ratings WHERE userId = ?)").run(userId);
+    db.prepare("DELETE FROM review_reports WHERE reporterType = 'user' AND reporterId = ?").run(userId);
     db.prepare("DELETE FROM ratings WHERE userId = ?").run(userId);
+    db.prepare("DELETE FROM inquiries WHERE userId = ?").run(userId);
     db.prepare("DELETE FROM service_records WHERE user_id = ?").run(userId);
     db.prepare("DELETE FROM service_plans WHERE user_id = ?").run(userId);
     db.prepare("DELETE FROM vehicles WHERE user_id = ?").run(userId);
@@ -1798,7 +1971,11 @@ app.delete("/api/auth/delete-company", requireCompanyAuth, (req, res) => {
 
   const deleteAccount = db.transaction(() => {
     db.prepare("DELETE FROM password_resets WHERE accountType = 'company' AND accountId = ?").run(companyId);
+    db.prepare("DELETE FROM review_reports WHERE ratingId IN (SELECT id FROM ratings WHERE serviceId = ?)").run(companyId);
+    db.prepare("DELETE FROM review_reports WHERE reporterType = 'company' AND reporterId = ?").run(companyId);
     db.prepare("DELETE FROM ratings WHERE serviceId = ?").run(companyId);
+    db.prepare("DELETE FROM inquiries WHERE companyId = ?").run(companyId);
+    db.prepare("DELETE FROM company_monthly_stats WHERE companyId = ?").run(companyId);
     db.prepare("DELETE FROM companies WHERE id = ?").run(companyId);
   });
 
@@ -1809,6 +1986,68 @@ app.delete("/api/auth/delete-company", requireCompanyAuth, (req, res) => {
     console.error("delete-company error:", e?.message || e);
     return res.status(500).json({ ok: false, error: "SERVER_ERROR" });
   }
+});
+
+// ======================
+// SEARCH BY NAME / TOWN
+// ======================
+// Lower case, without accents ("Vösendorf" = "vosendorf", "Straße" =
+// "strasse"), punctuation as spaces. Every word typed must occur in the
+// company's name or address. Common names of Austrian cities in the app's
+// other languages find the German one ("Виена", "Beč", "Viyana" -> "wien").
+const CITY_ALIASES = new Map(
+  Object.entries({
+    wien: ["виена", "вена", "беч", "vienna", "viena", "bec", "viyana", "wieden"],
+    graz: ["грац", "grac"],
+    linz: ["линц", "linc"],
+    salzburg: ["залцбург", "зальцбург", "salcburg"],
+    innsbruck: ["инсбрук", "insbruk"],
+  }).flatMap(([city, names]) => names.map((n) => [n, city]))
+);
+function searchText(value) {
+  return String(value ?? "")
+    .toLowerCase()
+    .replace(/ß/g, "ss")
+    .normalize("NFC")
+    .replace(/й/g, "\u0001") // a letter of its own, not "и" with an accent
+    .normalize("NFD")
+    .replace(/\p{M}+/gu, "")
+    .replace(/\u0001/g, "й")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+}
+function searchWords(q) {
+  return searchText(String(q ?? "").slice(0, 100)).split(" ").filter(Boolean).slice(0, 8);
+}
+function matchesSearch(company, words) {
+  if (words.length === 0) return true;
+  const hay = `${searchText(company.companyName)} ${searchText(company.address)}`;
+  return words.every((w) => hay.includes(w) || (CITY_ALIASES.has(w) && hay.includes(CITY_ALIASES.get(w))));
+}
+
+// GET /api/companies/map?category=tires&q=wien — every company with a
+// position, only what a map pin needs. Registered before /api/companies/:id.
+app.get("/api/companies/map", (req, res) => {
+  const category = req.query.category ? normalizeCategoryId(String(req.query.category)) : "";
+  const words = searchWords(req.query.q);
+  const items = [];
+  for (const c of db.prepare("SELECT * FROM companies WHERE lat IS NOT NULL AND lng IS NOT NULL").all()) {
+    const categories = parseCategories(c.categoriesJson);
+    if (category && !categories.includes(category)) continue;
+    if (!matchesSearch(c, words)) continue;
+    items.push({
+      id: c.id,
+      companyName: c.companyName,
+      address: c.address,
+      categories,
+      lat: Number(c.lat),
+      lng: Number(c.lng),
+      openNow: isOpenNow(c.workingHoursJson),
+      rating: getRatingStatsByCompanyId(c.id),
+      logoUrl: c.logoUrl ?? null,
+    });
+  }
+  return res.json({ ok: true, items });
 });
 
 // ======================
@@ -1828,6 +2067,7 @@ app.get("/api/companies", (req, res) => {
   const radiusKm  = req.query.radiusKm ? Number(req.query.radiusKm) : null;
   const hasUserPos = Number.isFinite(userLat) && Number.isFinite(userLng);
   const useRadius  = hasUserPos && Number.isFinite(radiusKm) && radiusKm > 0;
+  const words = searchWords(req.query.q); // optional; none = every company, as before
 
   const rows = db.prepare(`SELECT * FROM companies`).all();
 
@@ -1835,6 +2075,7 @@ app.get("/api/companies", (req, res) => {
   for (const c of rows) {
     const cats = parseCategories(c.categoriesJson);
     if (category && !cats.includes(category)) continue;
+    if (!matchesSearch(c, words)) continue;
 
     const companyLat = typeof c.lat === "number" ? c.lat : null;
     const companyLng = typeof c.lng === "number" ? c.lng : null;
@@ -1996,7 +2237,14 @@ app.get("/api/companies/nearest", (req, res) => {
     return res.status(400).json({ ok: false, error: "INVALID_INPUT" });
   }
 
-  const rows = db.prepare(`SELECT * FROM companies WHERE lat IS NOT NULL AND lng IS NOT NULL`).all();
+  // Optional: ?exclude=wash skips companies that offer nothing else (a driver
+  // looking for a workshop doesn't want a car wash). Not sent = as before.
+  const exclude = String(req.query.exclude || "").split(",").map(normalizeCategoryId).filter(Boolean);
+
+  const rows = db
+    .prepare(`SELECT * FROM companies WHERE lat IS NOT NULL AND lng IS NOT NULL`)
+    .all()
+    .filter((c) => exclude.length === 0 || parseCategories(c.categoriesJson).some((cat) => !exclude.includes(cat)));
 
   let nearest = null;
   let nearestDist = Infinity;
@@ -2222,12 +2470,14 @@ function ratingStats(serviceId) {
 app.get("/api/ratings/mine/:serviceId", requireUserAuth, (req, res) => {
   const serviceId = String(req.params.serviceId || "").trim();
   const row = db
-    .prepare("SELECT id, serviceId, value, createdAt FROM ratings WHERE userId = ? AND serviceId = ?")
+    .prepare("SELECT id, serviceId, value, createdAt, comment, commentHidden FROM ratings WHERE userId = ? AND serviceId = ?")
     .get(req.user.userId, serviceId);
   return res.json({ ok: true, serviceId, rating: row || null });
 });
 
-// PUT /api/ratings/:serviceId — set or change the user's own rating (1–5)
+// PUT /api/ratings/:serviceId — set or change the user's own rating (1–5),
+// optionally with a text: { value, comment }. comment not sent = the text
+// stays as it is; "" removes it.
 app.put("/api/ratings/:serviceId", requireUserAuth, (req, res) => {
   const userId = req.user.userId;
   const serviceId = String(req.params.serviceId || "").trim();
@@ -2236,6 +2486,10 @@ app.put("/api/ratings/:serviceId", requireUserAuth, (req, res) => {
   if (!Number.isInteger(value) || value < 1 || value > 5) {
     return res.status(400).json({ ok: false, error: "INVALID_INPUT" });
   }
+  const hasComment = req.body?.comment !== undefined;
+  const comment = hasComment ? cleanText(req.body.comment, REVIEW_MAX) : null;
+  if (hasComment && comment === null) return res.status(400).json({ ok: false, error: "INVALID_COMMENT" });
+  if (comment && containsLink(comment)) return res.status(400).json({ ok: false, error: "LINKS_NOT_ALLOWED" });
   if (!db.prepare("SELECT 1 FROM companies WHERE id = ?").get(serviceId)) {
     return res.status(404).json({ ok: false, error: "NOT_FOUND" });
   }
@@ -2254,10 +2508,20 @@ app.put("/api/ratings/:serviceId", requireUserAuth, (req, res) => {
         nowMs()
       );
     }
+    if (hasComment) {
+      // Once hidden by moderation, the text stays hidden after an edit too.
+      db.prepare("UPDATE ratings SET comment = ?, commentAt = ? WHERE userId = ? AND serviceId = ? AND comment IS NOT ?").run(
+        comment || null,
+        comment ? nowMs() : null,
+        userId,
+        serviceId,
+        comment || null
+      );
+    }
   })();
 
   const rating = db
-    .prepare("SELECT id, serviceId, value, createdAt FROM ratings WHERE userId = ? AND serviceId = ?")
+    .prepare("SELECT id, serviceId, value, createdAt, comment, commentHidden FROM ratings WHERE userId = ? AND serviceId = ?")
     .get(userId, serviceId);
   return res.json({ ok: true, rating, stats: ratingStats(serviceId) });
 });
@@ -2288,6 +2552,7 @@ app.post("/api/companies/:id/view", (req, res) => {
   if (!company) return res.status(404).json({ ok: false, error: "NOT_FOUND" });
 
   db.prepare("UPDATE companies SET viewCount = COALESCE(viewCount, 0) + 1 WHERE id = ?").run(id);
+  countMonthly(id, "views");
   const updated = db.prepare("SELECT viewCount FROM companies WHERE id = ?").get(id);
 
   return res.json({ ok: true, views: Number(updated?.viewCount || 0) });
@@ -2299,8 +2564,352 @@ app.post("/api/companies/:id/call", (req, res) => {
   const company = db.prepare("SELECT id FROM companies WHERE id = ?").get(id);
   if (!company) return res.status(404).json({ ok: false, error: "NOT_FOUND" });
   db.prepare("UPDATE companies SET callCount = COALESCE(callCount, 0) + 1 WHERE id = ?").run(id);
+  countMonthly(id, "calls");
   const updated = db.prepare("SELECT callCount FROM companies WHERE id = ?").get(id);
   return res.json({ ok: true, calls: Number(updated?.callCount || 0) });
+});
+
+// ======================
+// SHARED TEXT RULES (reviews, enquiries)
+// ======================
+const REVIEW_MAX = 1000;
+const INQUIRY_MIN = 10;
+const INQUIRY_MAX = 1500;
+
+// Trimmed plain text without control characters (line breaks stay), or null
+// when it isn't a string or is too long.
+function cleanText(value, max) {
+  if (typeof value !== "string" || value.length > max * 2) return null;
+  const s = value
+    .replace(/\r\n?/g, "\n")
+    .replace(/[\u0000-\u0009\u000b-\u001f\u007f‪-‮⁦-⁩]/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return s.length > max ? null : s;
+}
+// Public reviews carry no links (spam).
+function containsLink(text) {
+  return /https?:\/\/|www\./i.test(text) || /\b[a-z0-9-]+\.(?:com|net|org|info|biz|shop|at|de|bg|ro|ru|rs|eu)\b/i.test(text);
+}
+
+// One e-mail, never blocking or failing the request that caused it.
+function sendMailLater(to, subject, text) {
+  if (!hasSmtp() || !isValidEmail(to)) return;
+  setImmediate(async () => {
+    try {
+      await getTransporter().sendMail({ from: SMTP_FROM, to, subject, text });
+    } catch (e) {
+      console.log("❌ sendMail ERROR:", e?.message || e);
+    }
+  });
+}
+
+// The signed-in account of either kind: { type, id } or null.
+function readAccount(req) {
+  const m = String(req.headers.authorization || "").match(/^Bearer\s+(.+)$/i);
+  if (!m) return null;
+  try {
+    const d = jwt.verify(m[1], JWT_SECRET);
+    if (d?.type === "user" && d.userId && db.prepare("SELECT 1 FROM users WHERE id = ?").get(String(d.userId))) return { type: "user", id: d.userId };
+    if (d?.type === "company" && d.companyId && db.prepare("SELECT 1 FROM companies WHERE id = ?").get(String(d.companyId))) return { type: "company", id: d.companyId };
+  } catch {}
+  return null;
+}
+
+// ======================
+// MONTHLY STATISTICS
+// ======================
+const viennaMonthFormat = new Intl.DateTimeFormat("en-CA", { timeZone: BUSINESS_TIME_ZONE, year: "numeric", month: "2-digit" });
+function viennaMonth(ms = nowMs()) {
+  const p = Object.fromEntries(viennaMonthFormat.formatToParts(new Date(ms)).map((x) => [x.type, x.value]));
+  return `${p.year}-${p.month}`;
+}
+function countMonthly(companyId, column) {
+  if (!["views", "calls", "inquiries"].includes(column)) return;
+  db.prepare(
+    `INSERT INTO company_monthly_stats (companyId, month, ${column}) VALUES (?, ?, 1)
+     ON CONFLICT (companyId, month) DO UPDATE SET ${column} = ${column} + 1`
+  ).run(companyId, viennaMonth());
+}
+
+// GET /api/company/stats/monthly — the company's own last 6 months, oldest first
+app.get("/api/company/stats/monthly", requireCompanyAuth, (req, res) => {
+  const companyId = req.company.companyId;
+  const [y, m] = viennaMonth().split("-").map(Number);
+  const months = [];
+  for (let back = 5; back >= 0; back--) {
+    const d = new Date(Date.UTC(y, m - 1 - back, 1));
+    months.push(`${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`);
+  }
+  const rows = new Map(
+    db.prepare("SELECT * FROM company_monthly_stats WHERE companyId = ? AND month >= ?").all(companyId, months[0]).map((r) => [r.month, r])
+  );
+  return res.json({
+    ok: true,
+    months: months.map((month) => {
+      const r = rows.get(month);
+      return { month, views: r?.views || 0, calls: r?.calls || 0, inquiries: r?.inquiries || 0 };
+    }),
+  });
+});
+
+// ======================
+// REVIEWS (text next to the stars)
+// ======================
+// Shown with the first name and the initial of the last name only.
+function reviewAuthor(firstName, lastName) {
+  const first = String(firstName || "").trim().slice(0, 40);
+  const initial = Array.from(String(lastName || "").trim())[0];
+  return [first, initial ? `${initial.toUpperCase()}.` : ""].filter(Boolean).join(" ");
+}
+
+// GET /api/companies/:id/reviews?page=1 — newest first, 10 per page
+app.get("/api/companies/:id/reviews", (req, res) => {
+  const id = String(req.params.id || "").trim();
+  if (!db.prepare("SELECT 1 FROM companies WHERE id = ?").get(id)) return res.status(404).json({ ok: false, error: "NOT_FOUND" });
+  const limit = 10;
+  const page = Math.min(1000, Math.max(1, parseInt(req.query.page) || 1));
+  const where = "r.serviceId = ? AND r.comment IS NOT NULL AND r.commentHidden = 0";
+  const total = db.prepare(`SELECT COUNT(*) AS n FROM ratings r JOIN users u ON u.id = r.userId WHERE ${where}`).get(id).n;
+  const rows = db
+    .prepare(
+      `SELECT r.id, r.value, r.comment, r.commentAt, u.firstName, u.lastName
+       FROM ratings r JOIN users u ON u.id = r.userId
+       WHERE ${where} ORDER BY r.commentAt DESC, r.id LIMIT ? OFFSET ?`
+    )
+    .all(id, limit, (page - 1) * limit);
+  return res.json({
+    ok: true,
+    total,
+    page,
+    hasMore: page * limit < total,
+    items: rows.map((r) => ({ id: r.id, value: r.value, comment: r.comment, createdAt: r.commentAt, author: reviewAuthor(r.firstName, r.lastName) })),
+  });
+});
+
+// Reported reviews go by e-mail to the operator (MODERATION_EMAIL, else the
+// sending mailbox) with a link to a page where the text can be hidden or kept.
+// Nothing is hidden automatically: reports alone must not remove a fair review.
+const MODERATION_EMAIL = normalizeEmail(process.env.MODERATION_EMAIL || SMTP_USER);
+const reportsPerAccount = createKeyLimiter({ windowMs: 60 * 60 * 1000, max: 10 });
+
+app.post("/api/reviews/:id/report", (req, res) => {
+  const account = readAccount(req);
+  if (!account) return res.status(401).json({ ok: false, error: req.headers.authorization ? "INVALID_TOKEN" : "NO_TOKEN" });
+  const id = String(req.params.id || "").trim();
+  const review = db
+    .prepare("SELECT r.*, c.companyName FROM ratings r JOIN companies c ON c.id = r.serviceId WHERE r.id = ? AND r.comment IS NOT NULL AND r.commentHidden = 0")
+    .get(id);
+  if (!review) return res.status(404).json({ ok: false, error: "NOT_FOUND" });
+
+  const key = `${account.type}:${account.id}`;
+  if (reportsPerAccount.isBlocked(key)) return res.status(429).json({ ok: false, error: "RATE_LIMIT" });
+  reportsPerAccount.hit(key);
+
+  const first = !db.prepare("SELECT 1 FROM review_reports WHERE ratingId = ?").get(id);
+  db.prepare("INSERT OR IGNORE INTO review_reports (ratingId, reporterType, reporterId, createdAt) VALUES (?, ?, ?, ?)").run(
+    id,
+    account.type,
+    account.id,
+    nowMs()
+  );
+
+  if (first) {
+    const token = jwt.sign({ type: "moderation", ratingId: id }, JWT_SECRET, { expiresIn: "60d" });
+    sendMailLater(
+      MODERATION_EMAIL,
+      "AutoHelp – докладван отзив",
+      `Докладван е отзив за: ${review.companyName}\nОценка: ${review.value} / 5\n\n${review.comment}\n\nПрегледай го и реши дали да се скрие:\n${getPublicBaseUrl(req)}/moderation/review?token=${encodeURIComponent(token)}`
+    );
+  }
+  return res.json({ ok: true });
+});
+
+function escapeHtml(s) {
+  return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+}
+function readModerationToken(token) {
+  try {
+    const d = jwt.verify(String(token || ""), JWT_SECRET);
+    return d?.type === "moderation" && d.ratingId ? String(d.ratingId) : null;
+  } catch {
+    return null;
+  }
+}
+function moderationPage(res, status, body) {
+  res.setHeader("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("Cache-Control", "no-store");
+  return res
+    .status(status)
+    .type("html")
+    .send(
+      `<!doctype html><html lang="bg"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>AutoHelp</title><style>body{font:16px/1.5 system-ui,sans-serif;background:#0b0b0e;color:#f6f6f8;margin:0;padding:24px}main{max-width:560px;margin:auto}blockquote{margin:16px 0;padding:14px;border-radius:12px;background:#1a1a20;white-space:pre-wrap;overflow-wrap:anywhere}button{font:inherit;font-weight:700;min-height:48px;padding:0 18px;border:0;border-radius:12px;margin:0 8px 8px 0}.hide{background:#fa5a1b;color:#160903}.keep{background:#2b2b33;color:#fff}</style></head><body><main>${body}</main></body></html>`
+    );
+}
+
+// Opening the link changes nothing (mail programs open links by themselves);
+// only the buttons do.
+app.get("/moderation/review", (req, res) => {
+  const id = readModerationToken(req.query.token);
+  const r = id && db.prepare("SELECT r.*, c.companyName FROM ratings r JOIN companies c ON c.id = r.serviceId WHERE r.id = ?").get(id);
+  if (!r || !r.comment) return moderationPage(res, 404, "<h1>Отзивът вече не съществува или линкът е изтекъл.</h1>");
+  return moderationPage(
+    res,
+    200,
+    `<h1>Докладван отзив</h1><p>${escapeHtml(r.companyName)} · ${Number(r.value)} / 5 · ${r.commentHidden ? "скрит" : "видим"}</p><blockquote>${escapeHtml(r.comment)}</blockquote>
+     <form method="post" action="/moderation/review"><input type="hidden" name="token" value="${escapeHtml(req.query.token)}">
+     <button class="hide" name="action" value="hide">Скрий отзива</button><button class="keep" name="action" value="keep">Остави го видим</button></form>`
+  );
+});
+app.post("/moderation/review", (req, res) => {
+  const id = readModerationToken(req.body?.token);
+  const action = req.body?.action;
+  if (!id || (action !== "hide" && action !== "keep")) return moderationPage(res, 400, "<h1>Невалиден линк.</h1>");
+  db.prepare("UPDATE ratings SET commentHidden = ? WHERE id = ?").run(action === "hide" ? 1 : 0, id);
+  return moderationPage(res, 200, action === "hide" ? "<h1>Отзивът е скрит.</h1>" : "<h1>Отзивът остава видим.</h1>");
+});
+
+// ======================
+// ENQUIRIES (driver -> company, one reply)
+// ======================
+// The company sees the driver's name, and the phone number only if the driver
+// entered one; the e-mail address is never shown. E-mails only announce that
+// something new is waiting in the app and carry no message text.
+const INQUIRY_PER_HOUR = 5;
+const INQUIRY_PER_COMPANY_DAY = 3;
+const REPLY_MAILS = {
+  de: ["AutoHelp – Antwort auf deine Anfrage", (n) => `Hallo,\n\n${n} hat auf deine Anfrage geantwortet.\nÖffne die AutoHelp-App: Menü (⋯) → Meine Anfragen.`],
+  en: ["AutoHelp – reply to your enquiry", (n) => `Hi,\n\n${n} has replied to your enquiry.\nOpen the AutoHelp app: menu (⋯) → My enquiries.`],
+  bg: ["AutoHelp – отговор на запитването ти", (n) => `Здравей,\n\nИмаш отговор от ${n} на запитването си.\nОтвори приложението AutoHelp: меню (⋯) → Моите запитвания.`],
+  ro: ["AutoHelp – răspuns la cererea ta", (n) => `Salut,\n\n${n} a răspuns la cererea ta.\nDeschide aplicația AutoHelp: meniu (⋯) → Cererile mele.`],
+  ru: ["AutoHelp – ответ на ваш запрос", (n) => `Здравствуйте,\n\nполучен ответ от ${n} на ваш запрос.\nОткройте приложение AutoHelp: меню (⋯) → Мои запросы.`],
+  sr: ["AutoHelp – odgovor na tvoj upit", (n) => `Zdravo,\n\nstigao je odgovor od ${n} na tvoj upit.\nOtvori aplikaciju AutoHelp: meni (⋯) → Moji upiti.`],
+  tr: ["AutoHelp – talebine yanıt", (n) => `Merhaba,\n\n${n} talebini yanıtladı.\nAutoHelp uygulamasını aç: menü (⋯) → Taleplerim.`],
+  pl: ["AutoHelp – odpowiedź na Twoje zapytanie", (n) => `Cześć,\n\nmasz odpowiedź od ${n} na swoje zapytanie.\nOtwórz aplikację AutoHelp: menu (⋯) → Moje zapytania.`],
+};
+
+app.post("/api/companies/:id/inquiries", requireUserAuth, (req, res) => {
+  const userId = req.user.userId;
+  const companyId = String(req.params.id || "").trim();
+  const message = cleanText(req.body?.message, INQUIRY_MAX);
+  if (message === null || message.length < INQUIRY_MIN) return res.status(400).json({ ok: false, error: "INVALID_MESSAGE" });
+
+  const phoneRaw = String(req.body?.phone ?? "").trim();
+  const phone = phoneRaw ? normalizePhoneInput(phoneRaw) : null;
+  if (phone && !/^\+?\d{6,15}$/.test(phone)) return res.status(400).json({ ok: false, error: "PHONE_INVALID" });
+
+  const company = db.prepare("SELECT id, email FROM companies WHERE id = ?").get(companyId);
+  if (!company) return res.status(404).json({ ok: false, error: "NOT_FOUND" });
+
+  // A resent request (lost answer) returns the enquiry it already created.
+  const refRaw = req.body?.clientRef;
+  const clientRef = typeof refRaw === "string" && /^[A-Za-z0-9_-]{8,64}$/.test(refRaw) ? refRaw : null;
+  if (clientRef) {
+    const same = db.prepare("SELECT id, createdAt FROM inquiries WHERE userId = ? AND clientRef = ?").get(userId, clientRef);
+    if (same) return res.json({ ok: true, inquiry: same });
+  }
+
+  const now = nowMs();
+  const lastHour = db.prepare("SELECT COUNT(*) AS n FROM inquiries WHERE userId = ? AND createdAt > ?").get(userId, now - 60 * 60 * 1000).n;
+  const sameDay = db
+    .prepare("SELECT COUNT(*) AS n FROM inquiries WHERE userId = ? AND companyId = ? AND createdAt > ?")
+    .get(userId, companyId, now - 24 * 60 * 60 * 1000).n;
+  if (lastHour >= INQUIRY_PER_HOUR || sameDay >= INQUIRY_PER_COMPANY_DAY) return res.status(429).json({ ok: false, error: "RATE_LIMIT" });
+
+  const lang = String(req.body?.lang || "").toLowerCase();
+  const id = createId("q");
+  db.transaction(() => {
+    db.prepare("INSERT INTO inquiries (id, companyId, userId, message, phone, lang, clientRef, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(
+      id,
+      companyId,
+      userId,
+      message,
+      phone,
+      Object.hasOwn(REPLY_MAILS, lang) ? lang : "de",
+      clientRef,
+      now
+    );
+    countMonthly(companyId, "inquiries");
+  })();
+
+  sendMailLater(
+    company.email,
+    "AutoHelp – Neue Kundenanfrage",
+    "Hallo,\n\nüber AutoHelp ist eine neue Kundenanfrage eingegangen.\nÖffne die AutoHelp-App und sieh im Firmen-Dashboard unter „Anfragen“ nach.\n\n---\nYou have a new customer enquiry in the AutoHelp app."
+  );
+  return res.status(201).json({ ok: true, inquiry: { id, createdAt: now } });
+});
+
+// The driver's own enquiries. Loading the list marks the replies as seen.
+app.get("/api/user/inquiries", requireUserAuth, (req, res) => {
+  const items = db
+    .prepare(
+      `SELECT q.id, q.companyId, c.companyName, q.message, q.phone, q.createdAt, q.reply, q.repliedAt,
+              (q.reply IS NOT NULL AND q.replySeenAt IS NULL) AS isNew
+       FROM inquiries q JOIN companies c ON c.id = q.companyId
+       WHERE q.userId = ? ORDER BY COALESCE(q.repliedAt, q.createdAt) DESC LIMIT 100`
+    )
+    .all(req.user.userId)
+    .map((q) => ({ ...q, isNew: !!q.isNew }));
+  db.prepare("UPDATE inquiries SET replySeenAt = ? WHERE userId = ? AND reply IS NOT NULL AND replySeenAt IS NULL").run(nowMs(), req.user.userId);
+  return res.json({ ok: true, items });
+});
+// Deleting removes it for both sides: it is the driver's message.
+app.delete("/api/user/inquiries/:id", requireUserAuth, (req, res) => {
+  const r = db.prepare("DELETE FROM inquiries WHERE id = ? AND userId = ?").run(String(req.params.id), req.user.userId);
+  return r.changes ? res.json({ ok: true }) : res.status(404).json({ ok: false, error: "NOT_FOUND" });
+});
+
+app.get("/api/company/inquiries", requireCompanyAuth, (req, res) => {
+  const items = db
+    .prepare(
+      `SELECT q.id, q.message, q.phone, q.createdAt, q.readAt, q.reply, q.repliedAt, u.firstName, u.lastName
+       FROM inquiries q JOIN users u ON u.id = q.userId
+       WHERE q.companyId = ? AND q.hiddenByCompany = 0 ORDER BY q.createdAt DESC LIMIT 200`
+    )
+    .all(req.company.companyId)
+    .map(({ firstName, lastName, ...q }) => ({
+      ...q,
+      customerName: [firstName, lastName].map((x) => String(x || "").trim()).filter(Boolean).join(" "),
+    }));
+  return res.json({ ok: true, items, unread: items.filter((q) => !q.readAt).length });
+});
+
+function ownCompanyInquiry(req, res) {
+  const q = db
+    .prepare("SELECT * FROM inquiries WHERE id = ? AND companyId = ? AND hiddenByCompany = 0")
+    .get(String(req.params.id), req.company.companyId);
+  if (!q) res.status(404).json({ ok: false, error: "NOT_FOUND" });
+  return q;
+}
+app.post("/api/company/inquiries/:id/read", requireCompanyAuth, (req, res) => {
+  const q = ownCompanyInquiry(req, res);
+  if (!q) return;
+  db.prepare("UPDATE inquiries SET readAt = COALESCE(readAt, ?) WHERE id = ?").run(nowMs(), q.id);
+  return res.json({ ok: true });
+});
+app.post("/api/company/inquiries/:id/reply", requireCompanyAuth, (req, res) => {
+  const text = cleanText(req.body?.text, INQUIRY_MAX);
+  if (!text) return res.status(400).json({ ok: false, error: "INVALID_MESSAGE" });
+  const q = ownCompanyInquiry(req, res);
+  if (!q) return;
+  if (q.reply !== null) return res.status(409).json({ ok: false, error: "ALREADY_REPLIED" });
+  const now = nowMs();
+  db.prepare("UPDATE inquiries SET reply = ?, repliedAt = ?, readAt = COALESCE(readAt, ?) WHERE id = ?").run(text, now, now, q.id);
+
+  const user = db.prepare("SELECT email FROM users WHERE id = ?").get(q.userId);
+  const company = db.prepare("SELECT companyName FROM companies WHERE id = ?").get(q.companyId);
+  const [subject, body] = Object.hasOwn(REPLY_MAILS, q.lang || "") ? REPLY_MAILS[q.lang] : REPLY_MAILS.de;
+  if (user) sendMailLater(user.email, subject, body(company?.companyName || "AutoHelp"));
+  return res.json({ ok: true, reply: text, repliedAt: now });
+});
+// Only removes it from the company's list; the driver keeps the conversation.
+app.delete("/api/company/inquiries/:id", requireCompanyAuth, (req, res) => {
+  const q = ownCompanyInquiry(req, res);
+  if (!q) return;
+  db.prepare("UPDATE inquiries SET hiddenByCompany = 1 WHERE id = ?").run(q.id);
+  return res.json({ ok: true });
 });
 
 // ======================
